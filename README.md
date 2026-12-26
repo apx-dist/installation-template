@@ -1,74 +1,96 @@
 # apx installation
 
+**Your setup page: [issue #1, "Set up apx"](../../issues/1).** It always shows the one next step, with every link
+filled in for your accounts, and GitHub notifies you when it changes.
+
 This repository is one dedicated apx installation: your own copy of apx in your own Cloudflare and AWS accounts, under
 your own domain. You edit `installation.json`; the Action in `.github/workflows/apx.yml` does everything else, with no
-terminal and no secret on a laptop. The installer is the private npm package `@apx-dist/installer` on GitHub Packages,
-signed by apx's release workflow; `scripts/` checks each release before it runs, and is this template's own code, not
-the release's. The one secret in GitHub is the read token for releases.
+terminal and no secret on a laptop. The installer is the private npm package `@apx-dist/installer`, signed by apx's
+release workflow, which this repository's Action downloads from apx with GitHub's own identity for it
+([Releases](#releases)); `scripts/` checks each release before it runs, and is this template's own code, not the
+release's. GitHub holds no secret of apx's. A coding agent can do most of it with you: [AGENTS.md](AGENTS.md).
 
 ## Install
 
-Each step's page tells you the next one.
+You need a domain on Cloudflare with Workers Paid, R2 and Zero Trust turned on; an AWS account where you are an
+administrator; and a GitHub organization on GitHub Team or Enterprise, licensed by apx ([Releases](#releases)), where
+you administer this repository (GitHub Free cannot enforce the ruleset or the environment's branch rule on a private
+repository, and the install refuses without both).
 
-1. **Accounts.** A domain on Cloudflare with Workers Paid, R2 and Zero Trust turned on; an AWS account where you are an
-   administrator; a New Relic account; a GitHub organization on GitHub Team or Enterprise, where you administer this
-   repository (GitHub Free cannot enforce the ruleset or the environment's branch rule on a private repository, and the
-   install refuses without both).
-2. **This repository.** On GitHub, **Use this template** → a private repository of your organization.
-3. **The read token** for releases, before the first commit: make it and add it to this repository as two secrets
-   named `APX_PACKAGES_TOKEN` ([Access to releases](#access-to-releases)).
-4. **The settings commit.** Fill in `installation.json`: `zone`, `owner` (your email), `cloudflare.accountId`,
-   `aws.accountId`, `aws.region`, `newRelic.accountId` and `newRelic.region` (`us` or `eu`, as New Relic's address
-   shows). In `.github/CODEOWNERS`, put your apx admins' GitHub team or user names. Commit both to `main`.
-5. **The setup page.** The commit starts the Action. It cannot sign in to AWS yet, so its run's summary page shows what
-   to do, with every link filled in for your accounts:
-   - import the protections: Settings → Rules → Rulesets → New ruleset → **Import a ruleset** →
-     `.github/rulesets/main.json`, then open it and check that its **bypass list is empty**; and an environment
-     `apx-production` with deployment branches `main` only;
-   - the **Cloudflare token link**: add the one permission it cannot fill in (the page names it), create the token and
-     copy it;
-   - a New Relic **User key**: create it and copy it;
-   - the **AWS stack link**: paste both, tick the acknowledgement, **Create stack**. The two keys live only in AWS.
-6. **Run.** Actions → apx → **Run workflow**: `apply`, tick **bypass list is empty** (a repository administrator), Run.
-   The install takes about half an hour.
-7. **Sign in.** When the run's summary says the first owner signs in, open `https://admin.<zone>`, sign in with the
-   code apx emails you there, and create your apx passkey. The page shows its check code (`XXXX-XXXX`).
-8. **Approve owner.** Actions → apx → Run workflow: `approve-owner`, the check code, Run. The install then finishes.
-9. **The recovery kit.** The run's summary links the kit in your AWS account: download it, keep it offline, and delete
-   every version of it there. Runs fail their checks while a version is left a week later.
-10. **The dashboard** lists what is left: a second admin, alert addresses (each confirms New Relic's email once), the
-    Cloudflare token's expiry, the apx GitHub App.
+1. **[Edit installation.json](../../edit/main/installation.json)** (the fields are below) and in
+   `.github/CODEOWNERS` put your apx admins' GitHub team or user names. Commit both straight to `main`: its
+   protections come in the next step.
+2. **Follow [the setup page](../../issues/1).** Each run of the Action rewrites it with the next step: GitHub's
+   protections, the Cloudflare token and the AWS stack, the install (about half an hour; you can leave), your sign-in
+   and passkey, Approve owner, the recovery kit. A step that fails says what to fix.
+3. **The dashboard** at `https://admin.<zone>` lists what is left: a second admin, connecting your agent, the
+   Cloudflare token's expiry, the apx GitHub App, and [alerts](#set-up-alerts-later).
 
-## Access to releases
+The Run workflow inputs **trial** and **tags** are for apx's own staging installation: leave them empty, they run
+nothing in any other repository.
 
-apx gives your GitHub user read access to the private repository `apx-dist/installer`; its releases are readable by
-exactly the people who can read it. This repository reads them with a **read token** of that user:
+### installation.json
 
-1. Open <https://github.com/settings/tokens/new?scopes=read:packages&description=apx%20releases> (a personal access
-   token (classic): GitHub Packages takes no fine-grained token). Keep only **read:packages** ticked, pick an expiry,
-   **Generate token**, copy it.
-2. In this repository, Settings → Secrets and variables → **Actions** → New repository secret, name
-   `APX_PACKAGES_TOKEN`, paste; then the same under **Dependabot** (Dependabot's upgrade pull requests and their
-   release diff read only Dependabot secrets).
+| Field | What to put | Where to find it |
+| --- | --- | --- |
+| `zone` | The domain apx lives under (`admin.<zone>`, `api.<zone>`, …), such as `apx.example.com` | A zone in your Cloudflare account |
+| `owner` | Your email: the first owner, who signs in first | |
+| `cloudflare.accountId` | The Cloudflare account that holds the zone (32 hex digits) | Cloudflare dashboard → the zone's Overview, right column, **Account ID** |
+| `aws.accountId` | The AWS account apx runs in (12 digits) | AWS console, top right menu |
+| `aws.region` | The AWS region for apx's servers, such as `eu-central-1` | Pick the one nearest your team |
 
-It reads releases and nothing else. Use the token of a user who stays: access ends with that user's. On a laptop,
-`./scripts/setup.sh` reads it from `APX_PACKAGES_TOKEN` or the macOS keychain item `apx-install-github-packages`
-(`security add-generic-password -U -s apx-install-github-packages -a apx -w`). Before the token expires, make a new one
-and replace both secrets.
+Leave `sentinelSize` as it is. Every other field is optional; the installer's schema
+(`node_modules/@apx-dist/installer/installation.schema.json`) describes them.
+
+## Releases
+
+apx licenses your GitHub organization (or user) by its name and numeric id, which you send apx when you sign up
+(`gh api orgs/<name> --jq .id`, or `users/<name>`). This repository's Action then downloads releases from apx's release
+server with an OIDC token GitHub gives the job: it names this repository and its branch, lives minutes, and only
+`main`'s jobs are let in. Nothing to make, store, rotate or renew. Each release's Sigstore signature and the lockfile's
+hash are checked by `scripts/verify-release.sh` before anything of it runs, wherever its bytes came from. A run whose
+organization apx has not licensed yet stops with the name and id to send.
+
+### From a laptop
+
+A laptop gets no such token, so it installs the copy the Action verified: on an up-to-date `main`, download the newest
+artifact `apx-release` (only Apply makes one) into `.apx-release/`, then run `setup.sh`, which checks it as any download:
+
+```sh
+gh run download --name apx-release --dir .apx-release "$(gh api 'repos/{owner}/{repo}/actions/artifacts?name=apx-release&per_page=1' --jq '.artifacts[0].workflow_run.id')"
+./scripts/setup.sh
+```
 
 ## Upgrades
 
-Dependabot opens each new release as a pull request. Its job shows the release diff: what each Terraform
-configuration, Worker, migration and the stack change, with security-relevant changes flagged. Merge it after review;
-the merge deploys it. A rollback is the same with the older version; the installer refuses a version older than the
+The workflow **apx upgrade** (`.github/workflows/apx-upgrade.yml`) checks daily and opens each release as a pull request
+three days after it is published, verified, with the release diff as its text: what each Terraform configuration,
+Worker, migration and the stack change, with security-relevant changes flagged. Merge it after review; the merge
+deploys it. It opens pull requests with the workflow's own token, so Settings → Actions → General → **Allow GitHub
+Actions to create and approve pull requests** must be on (otherwise its run links the branch to open by hand). A rollback is the same with the older version; the installer refuses a version older than the
 live database can serve and names anything it cannot undo. Read each release's notes first.
 
 The Action refuses to run while `main` lacks its protections (a pull request, an approval, a code owner's review) or
 `apx-production` deploys from another branch. Nothing pushes to `main` but a merge.
 
-## Where alerts go
+## Set up alerts (later)
 
-To your `owner` address unless `newRelic.alertChannels` lists others:
+apx installs with no alerting service. Alerts go through New Relic, and anyone with access (a DevOps engineer, say)
+can set them up at any time:
+
+1. In New Relic, API keys → Create a key → type **User**; copy it.
+2. In CloudFormation, the stack `apx-bootstrap` → Update → **Use current template** → paste the key into
+   `NewRelicApiKey`, leave the rest, Update.
+3. Add to `installation.json`, through a pull request:
+
+   ```json
+   "newRelic": { "accountId": 1234567, "region": "us" }
+   ```
+
+   `region` is `us` or `eu`, as New Relic's address shows. Its merge applies it. Each alert address confirms New
+   Relic's email once.
+
+Alerts go to your `owner` address unless `newRelic.alertChannels` lists others:
 
 ```json
 "alertChannels": [
@@ -77,9 +99,9 @@ To your `owner` address unless `newRelic.alertChannels` lists others:
 ]
 ```
 
-`minSeverity` is `warning` (every alert, the default) or `critical`. Each email address gets New Relic's confirmation
-link and no alert until it opens it. A Discord channel needs a webhook added as a New Relic destination; the webhook URL
-is a secret and never goes into this file. Every Monday at 10:00 UTC a test alert goes to every channel.
+`minSeverity` is `warning` (every alert, the default) or `critical`. A Discord channel needs a webhook added as a New
+Relic destination; the webhook URL is a secret and never goes into this file. Every Monday at 10:00 UTC a test alert
+goes to every channel.
 
 ## Delete the installation
 
@@ -87,8 +109,8 @@ Six actions, for an installation this Action installed:
 
 1. An AWS administrator: CloudFormation → `apx-bootstrap` → Update → use the current template → `AllowDelete`: `yes`.
 2. Actions → apx → Run workflow: `delete-installation`, type the zone, Run. It checks every account and the zone match
-   this repository, deletes what the install made (New Relic's alerts and dashboards, the Workers, databases,
-   buckets, Sentinel) and keeps what it adopted, such as an existing Secrets Store.
+   this repository, deletes what the install made (the Workers, databases, buckets, Sentinel, and New Relic's alerts
+   and dashboards when alerts were set up) and keeps what it adopted, such as an existing Secrets Store.
 3. CloudFormation: delete the stack `apx-bootstrap`; it empties and deletes the state bucket.
 4. Cloudflare: delete the token.
 
@@ -100,13 +122,15 @@ Recovering a lost last owner is apx support's procedure, from a laptop.
 | --- | --- |
 | `installation.json` | Your installation: the only file you edit |
 | `package.json`, `package-lock.json` | The pinned release and its integrity hash |
-| `.npmrc` | `ignore-scripts=true` (no package's install script ever runs); apx releases from GitHub Packages with `APX_PACKAGES_TOKEN` |
+| `.npmrc` | `ignore-scripts=true` (no package's install script ever runs); apx releases from apx's release server with the job's OIDC token |
 | `scripts/setup.sh`, `scripts/verify-release.sh` | Verify the pinned release, then install it |
 | `scripts/apx.sh` | Starts the release's installer |
 | `scripts/release-diff.mjs` | Two releases compared as data, for upgrade pull requests |
-| `.github/workflows/apx.yml` | The Action: setup page, install and upgrades, Approve owner, Delete installation |
+| `scripts/release-step.sh` | The setup issue's step when no release could be verified (the installer writes every other) |
+| `AGENTS.md` | How a coding agent installs apx with you |
+| `.github/workflows/apx.yml` | The Action: the setup issue, install and upgrades, Approve owner, Delete installation |
+| `.github/workflows/apx-upgrade.yml` | Upgrade pull requests |
 | `.github/rulesets/main.json`, `.github/CODEOWNERS` | The protections you import and the admins who review |
-| `.github/dependabot.yml` | Upgrade pull requests |
 
 Never edit Terraform, copy files out of a release, run a migration by hand, or install a release without
 `./scripts/setup.sh`.

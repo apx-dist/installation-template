@@ -6,6 +6,6 @@
     "apx": "./scripts/apx.sh"
   },
   "dependencies": {
-    "@apx-dist/installer": "0.31.0"
+    "@apx-dist/installer": "0.31.1"
   }
 }

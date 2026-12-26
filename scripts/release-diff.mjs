@@ -4,8 +4,8 @@
 // scripts/verify-release.sh (signature and integrity), unpacks them without running anything, and compares their
 // manifests as data: Terraform files per configuration (security-relevant ones flagged), expected destroys, Workers,
 // migrations, floor and drops, the AWS bootstrap, Sentinel, new installation secrets; and, whether or not the release
-// changes, every other package of package-lock.json (wrangler runs with the Cloudflare token) and package.json. Read-only; its one credential is
-// the read token for apx's private releases (APX_PACKAGES_TOKEN), which verify-release.sh uses to download them.
+// changes, every other package of package-lock.json (wrangler runs with the Cloudflare token) and package.json. Read-only; it holds no
+// credential: verify-release.sh downloads each release with the job's OIDC token for apx's release server.
 //
 //   node scripts/release-diff.mjs --base origin/main >> "$GITHUB_STEP_SUMMARY"
 //   node scripts/release-diff.mjs --base HEAD --head-dir pr    the pins of a pull request checked out in pr/, as data

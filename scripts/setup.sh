@@ -1,7 +1,8 @@
 #!/bin/bash
 # Verifies the pinned apx release (its Sigstore signature from apx's release workflow, published on apx-dist/releases),
-# then installs it from apx's private GitHub Packages registry (the read token APX_PACKAGES_TOKEN) without running any
-# package's install script, then checks the registry signatures of everything it pulled in from registry.npmjs.org
+# downloaded from apx's release server with this GitHub Actions job's OIDC token, or the Action's copy a laptop put in
+# .apx-release/ (verify-release.sh); then installs exactly those verified bytes without running any package's install
+# script, then checks the registry signatures of everything it pulled in from registry.npmjs.org
 # (Wrangler and its dependencies). Run it directly, never through
 # `npm run` (verify-release.sh says why): after a clone, and after every change of the pinned version.
 #
@@ -32,26 +33,26 @@ PATH="$clean_path"
 export PATH
 NPM="${APX_VERIFY_NPM:-$(command -v npm)}" || fail "npm is not installed (README, Prerequisites)"
 case "$NPM" in /*) ;; *) fail "npm does not resolve to an absolute path" ;; esac
-SECURITY="${APX_VERIFY_SECURITY:-/usr/bin/security}"
 [ $# -le 1 ] || fail "usage: ./scripts/setup.sh [<version>]"
-
-# The read token for apx's private releases on GitHub Packages (README, "Access to releases"): from the environment
-# (CI's secret), else the macOS keychain item apx-install-github-packages. npm reads it from the environment through
-# .npmrc, so it is written to no file.
-if [ -z "${APX_PACKAGES_TOKEN:-}" ] && [ -x "$SECURITY" ]; then
-  APX_PACKAGES_TOKEN="$("$SECURITY" find-generic-password -s apx-install-github-packages -w 2> /dev/null)" || APX_PACKAGES_TOKEN=""
-fi
-[ -n "${APX_PACKAGES_TOKEN:-}" ] ||
-  fail "no read token for apx releases: set APX_PACKAGES_TOKEN, or store it in your macOS keychain (README, Access to releases)"
-export APX_PACKAGES_TOKEN
 
 case "$0" in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
 if [ $# -eq 1 ]; then
   [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "'$1' is not one exact version"
+  APX_RELEASE_TOKEN="$(./scripts/verify-release.sh --print-token)"
+  export APX_RELEASE_TOKEN
   "$NPM" install --package-lock-only --ignore-scripts --save-exact "@apx-dist/installer@$1"
 fi
-./scripts/verify-release.sh
-# npm checks every tarball against package-lock.json, so it installs the bytes just verified.
+# The verified tarball is kept in .apx-release/ (ignored by git): npm's cache gets it under its SHA-512, so `npm ci`
+# installs those bytes without downloading the release again (npm checks every tarball against package-lock.json),
+# and the apply job hands the same file to a laptop as the run's artifact apx-release (README, From a laptop).
+./scripts/verify-release.sh --keep .apx-release
+# npm audit signatures below reads the release's manifest from apx's release server too: in the Action the job's token
+# goes to npm as well (from the environment through .npmrc, never a file).
+if [ -z "${APX_RELEASE_TOKEN:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+  APX_RELEASE_TOKEN="$(./scripts/verify-release.sh --print-token)"
+  export APX_RELEASE_TOKEN
+fi
+for tarball in .apx-release/apx-dist-installer-*.tgz; do "$NPM" cache add "$tarball" > /dev/null; done
 "$NPM" ci --ignore-scripts
 # npmjs.org's attestation endpoint sometimes answers a bare "OK" instead of JSON (FilmGrail's CI, 2026-12-03, twice):
 # npm reports FETCH_ERROR. Only that is retried, twice, 10 seconds apart; a signature that does not verify fails at once.

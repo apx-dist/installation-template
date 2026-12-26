@@ -1,6 +1,8 @@
 # The installer's working folder (variables, backend override, rendered Wrangler configurations, plans): rebuilt on every run.
 .apx/
 node_modules/
+# The verified release tarball scripts/setup.sh keeps (and a laptop's copy of the Action's): never committed.
+.apx-release/
 *.tfplan
 .terraform/
 # A recovery kit never belongs in a repository (the installer refuses a path inside one anyway).

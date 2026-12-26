@@ -1,0 +1,120 @@
+# apx's upgrade pull requests (README, Upgrades). Once a day, and on Run workflow, this asks apx's release server for
+# its releases with GitHub's OIDC token for that server (the same download every apx job makes; no secret), and when
+# a newer release has been out for three days (so a release apx withdraws usually never reaches this repository), it
+# pins that release on a branch, verifies it with scripts/verify-release.sh, and opens a pull request whose text is the
+# release diff. Never merged by itself: the merge is a person's approval, and the merge's push deploys it.
+#
+# The pull request is opened with this job's GITHUB_TOKEN, which GitHub lets do so only when the repository allows it
+# (Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests"; the setup page's
+# protections step sets it). Otherwise the run's summary links the branch to open the pull request by hand. A pull
+# request a workflow opens starts no other workflow, so the diff is written here, not by apx.yml.
+name: apx upgrade
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: apx-upgrade
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  upgrade:
+    name: Upgrade pull request
+    # Only main's copy of this file and its scripts run, and only main's token downloads.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      # contents: push the upgrade branch (main stays behind its ruleset). pull-requests: open the pull request.
+      contents: write
+      pull-requests: write
+      # Only apx's release server takes this job's token: it carries no environment, so the AWS role refuses it.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.15.1'
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: The newest release out for three days
+        id: next
+        run: |
+          APX_RELEASE_TOKEN="$(./scripts/verify-release.sh --print-token)"
+          export APX_RELEASE_TOKEN
+          npm view @apx-dist/installer time --json > "$RUNNER_TEMP/times.json"
+          # Releases only, no pre-release; the newest whose publication is three days old and newer than the pin.
+          next="$(node -e '
+            const fs = require("node:fs");
+            const pinned = JSON.parse(fs.readFileSync("package.json", "utf8")).dependencies["@apx-dist/installer"];
+            const times = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const key = v => v.split(".").map(Number);
+            const newer = (a, b) => { const [x, y] = [key(a), key(b)]; for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
+            const due = Date.now() - 3 * 24 * 3600 * 1000;
+            const ready = Object.entries(times)
+              .filter(([v, t]) => /^\d+\.\d+\.\d+$/.test(v) && Date.parse(t) <= due && newer(v, pinned))
+              .map(([v]) => v)
+              .sort((a, b) => (newer(a, b) ? 1 : -1));
+            process.stdout.write(ready.at(-1) ?? "");
+          ' "$RUNNER_TEMP/times.json")"
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+          if [ -z "$next" ]; then echo "No newer apx release has been out for three days." | tee -a "$GITHUB_STEP_SUMMARY"; fi
+      - name: Is it proposed already
+        id: proposed
+        if: steps.next.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          # Any pull request from the branch, open or closed: a closed one was a person's no, never reopened here.
+          count="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "apx-upgrade/$VERSION" --state all --json number --jq length)"
+          if [ "$count" != 0 ]; then echo "apx $VERSION is proposed already (apx-upgrade/$VERSION)." | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+      - name: Pin, verify and describe the release
+        if: steps.next.outputs.version != '' && steps.proposed.outputs.count == '0'
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          APX_RELEASE_TOKEN="$(./scripts/verify-release.sh --print-token)"
+          export APX_RELEASE_TOKEN
+          npm install --package-lock-only --ignore-scripts --save-exact "@apx-dist/installer@$VERSION" > /dev/null
+          unset APX_RELEASE_TOKEN
+          ./scripts/verify-release.sh
+          {
+            echo "apx $VERSION: [release notes](https://github.com/apx-dist/releases/releases/tag/v$VERSION). Read them (they name anything to do first, such as updating the AWS stack), then approve and merge: the merge deploys it."
+            echo
+            node scripts/release-diff.mjs --base HEAD
+          } > "$RUNNER_TEMP/body.md"
+          # GitHub takes at most 65,536 characters; the run's summary keeps the whole diff.
+          cat "$RUNNER_TEMP/body.md" >> "$GITHUB_STEP_SUMMARY"
+          head -c 60000 "$RUNNER_TEMP/body.md" > "$RUNNER_TEMP/pr.md"
+          [ "$(wc -c < "$RUNNER_TEMP/body.md")" -le 60000 ] || printf '\n\n…cut: the whole diff is in the run summary, %s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> "$RUNNER_TEMP/pr.md"
+      - name: Open the upgrade pull request
+        if: steps.next.outputs.version != '' && steps.proposed.outputs.count == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          branch="apx-upgrade/$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add package.json package-lock.json
+          git commit -q -m "apx $VERSION"
+          # The token reaches git through a header for this one push, never a file.
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push -q origin "HEAD:refs/heads/$branch"
+          if gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "apx $VERSION" --body-file "$RUNNER_TEMP/pr.md" 2> "$RUNNER_TEMP/pr.err"; then
+            exit 0
+          fi
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1"
+          echo "::warning::GitHub refused this workflow a pull request ($(head -c 200 "$RUNNER_TEMP/pr.err")). Open it from $link, or allow GitHub Actions to create pull requests (Settings → Actions → General)."
+          echo "Open the upgrade pull request: $link (paste the diff above as its text)" >> "$GITHUB_STEP_SUMMARY"

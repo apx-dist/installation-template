@@ -7,10 +7,13 @@
 #   ./scripts/verify-release.sh --version V --integrity sha512-… [--keep DIR]
 #                                                       another version (scripts/release-diff.mjs); --keep leaves the
 #                                                       verified tarball in DIR
+#   ./scripts/verify-release.sh --print-token           prints the download token (below) and checks nothing
 #
-# 1. `npm pack @apx-dist/installer@<version>` downloads the tarball from apx's private GitHub Packages registry
-#    (.npmrc maps @apx-dist there; the read token APX_PACKAGES_TOKEN, from the environment or the macOS keychain,
-#    signs in); the registry form runs no script;
+# 1. The tarball: .apx-release/apx-dist-installer-<version>.tgz when it is there (a laptop puts the Action's verified
+#    copy there: README, From a laptop), else `npm pack @apx-dist/installer@<version>` from apx's release server
+#    (.npmrc maps @apx-dist there). The server admits this repository's GitHub Actions jobs on main by their OIDC token,
+#    which GitHub gives a job with `id-token: write`: no secret is stored anywhere. APX_RELEASE_TOKEN, when set, is used
+#    as it is. The registry form runs no script; where the bytes come from does not matter to the checks below;
 # 2. its SHA-512 must equal the lockfile's integrity;
 # 3. `cosign verify-blob` must accept the signature bundle published beside the release notes on
 #    https://github.com/apx-dist/releases for exactly apx's release workflow on main and GitHub's OIDC issuer;
@@ -18,14 +21,16 @@
 #
 # /bin/bash runs it, never a bash found on PATH. PATH is cleaned of node_modules folders and relative entries with shell
 # built-ins before any other program runs; npm, node, curl and cosign are then found once on it and used by absolute
-# path, and the base system's tools (mktemp, tail, tar, mkdir, cp, rm, security) by their fixed paths. APX_VERIFY_NPM, _NODE,
-# _CURL, _COSIGN and _SECURITY replace them for this script's own tests only.
+# path, and the base system's tools (mktemp, tail, tar, mkdir, cp, rm) by their fixed paths. APX_VERIFY_NPM, _NODE,
+# _CURL and _COSIGN replace them for this script's own tests only.
 set -euo pipefail
 
 PACKAGE='@apx-dist/installer'
 IDENTITY='https://github.com/MarsX-Private/apx/.github/workflows/release.yml@refs/heads/main'
 ISSUER='https://token.actions.githubusercontent.com'
 BUNDLES='https://github.com/apx-dist/releases/releases/download'
+# The audience apx's release server expects (apps/control releases.ts): its address and /releases.
+AUDIENCE='https://admin.marsapi.net/dev/v1/releases'
 
 fail() {
   echo "verify-release: $*" >&2
@@ -57,21 +62,40 @@ NPM="${APX_VERIFY_NPM:-$(tool npm)}"
 NODE="${APX_VERIFY_NODE:-$(tool node)}"
 CURL="${APX_VERIFY_CURL:-$(tool curl)}"
 COSIGN="${APX_VERIFY_COSIGN:-$(tool cosign)}"
-SECURITY="${APX_VERIFY_SECURITY:-/usr/bin/security}"
 
 case "$0" in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
 
 version=""
 integrity=""
 keep=""
+print_token=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="${2:-}"; shift 2 ;;
     --integrity) integrity="${2:-}"; shift 2 ;;
     --keep) keep="${2:-}"; shift 2 ;;
+    --print-token) print_token=yes; shift ;;
     *) fail "unknown argument $1" ;;
   esac
 done
+
+# The download token: APX_RELEASE_TOKEN as it is, else this GitHub Actions job's OIDC token for apx's release server
+# (the job needs `id-token: write`). It lives minutes and names this repository and its branch; npm reads it from the
+# environment through .npmrc, so it is written to no file.
+release_token() {
+  if [ -n "${APX_RELEASE_TOKEN:-}" ]; then printf '%s' "$APX_RELEASE_TOKEN"; return; fi
+  [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] ||
+    fail "no download token for apx releases: run this in the repository's GitHub Action (with id-token: write), or put the Action's verified tarball in .apx-release/ first (README, From a laptop)"
+  local answer
+  answer="$("$CURL" -fsS --proto '=https' -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE")" ||
+    fail "GitHub gave this job no OIDC token (does the job have id-token: write?)"
+  "$NODE" -e 'const v = JSON.parse(process.argv[1]).value; if (typeof v !== "string") process.exit(1); process.stdout.write(v)' "$answer" ||
+    fail "GitHub's OIDC answer holds no token"
+}
+if [ -n "$print_token" ]; then
+  release_token
+  exit 0
+fi
 
 if [ -z "$version" ]; then
   [ -f package-lock.json ] || fail "no package-lock.json: run npm install --package-lock-only --ignore-scripts --save-exact $PACKAGE@<version> first (README)"
@@ -89,23 +113,24 @@ fi
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "$PACKAGE is pinned to '$version', not one exact version"
 [[ "$integrity" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || fail "the integrity of $PACKAGE@$version is '$integrity', not a SHA-512"
 
-# The read token for apx's private releases on GitHub Packages (README, "Access to releases"): from the environment
-# (CI's secret), else the macOS keychain item apx-install-github-packages. npm reads it from the environment through
-# .npmrc, so it is written to no file.
-if [ -z "${APX_PACKAGES_TOKEN:-}" ] && [ -x "$SECURITY" ]; then
-  APX_PACKAGES_TOKEN="$("$SECURITY" find-generic-password -s apx-install-github-packages -w 2> /dev/null)" || APX_PACKAGES_TOKEN=""
-fi
-[ -n "${APX_PACKAGES_TOKEN:-}" ] ||
-  fail "no read token for apx releases: set APX_PACKAGES_TOKEN, or store it in your macOS keychain (README, Access to releases)"
-export APX_PACKAGES_TOKEN
-
 work="$(/usr/bin/mktemp -d)"
 trap '/bin/rm -rf "$work"' EXIT
 tarball="$work/apx-dist-installer-$version.tgz"
 bundle="$work/apx-installation-$version.sigstore.json"
 
-"$NPM" pack "$PACKAGE@$version" --ignore-scripts --pack-destination "$work" > "$work/pack.log" 2>&1 ||
-  fail "npm pack $PACKAGE@$version failed: $(/usr/bin/tail -n 5 "$work/pack.log")"
+local_copy=".apx-release/${tarball##*/}"
+if [ -f "$local_copy" ]; then
+  /bin/cp "$local_copy" "$tarball"
+else
+  APX_RELEASE_TOKEN="$(release_token)"
+  export APX_RELEASE_TOKEN
+  if ! "$NPM" pack "$PACKAGE@$version" --ignore-scripts --pack-destination "$work" > "$work/pack.log" 2>&1; then
+    # 403: the token was good, but apx has not licensed this repository's owner (README, Releases).
+    [[ "$(< "$work/pack.log")" != *E403* ]] ||
+      fail "apx's release server does not license ${GITHUB_REPOSITORY_OWNER:-the owner of this repository} (GitHub owner id ${GITHUB_REPOSITORY_OWNER_ID:-unknown}): send apx that name and id; only the main branch downloads"
+    fail "npm pack $PACKAGE@$version failed: $(/usr/bin/tail -n 5 "$work/pack.log")"
+  fi
+fi
 [ -f "$tarball" ] || fail "npm pack wrote no ${tarball##*/}"
 
 actual="sha512-$("$NODE" -e 'process.stdout.write(require("node:crypto").createHash("sha512").update(require("node:fs").readFileSync(process.argv[1])).digest("base64"))' "$tarball")"
@@ -126,6 +151,7 @@ inside="$(/usr/bin/tar -xzOf "$tarball" package/package.json | "$NODE" -e '
 
 if [ -n "$keep" ]; then
   /bin/mkdir -p "$keep"
-  /bin/cp "$tarball" "$keep/"
+  # The laptop's own copy is already there.
+  [ "$local_copy" -ef "$keep/${tarball##*/}" ] || /bin/cp "$tarball" "$keep/"
 fi
 echo "verify-release: $PACKAGE@$version verified (signed by apx's release workflow on main, matches package-lock.json)"

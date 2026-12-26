@@ -1,0 +1,4 @@
+# Every change in this repository decides what apx deploys, so every pull request needs a review by apx's admins (the
+# ruleset in .github/rulesets/main.json requires it). In the same commit as installation.json, replace the name below
+# with your apx admins' GitHub team (@your-org/apx-admins) or user names (@alice @bob).
+*  @your-org/apx-admins

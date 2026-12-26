@@ -1,0 +1,7 @@
+# The installer's working folder (variables, backend override, rendered Wrangler configurations, plans): rebuilt on every run.
+.apx/
+node_modules/
+*.tfplan
+.terraform/
+# A recovery kit never belongs in a repository (the installer refuses a path inside one anyway).
+*recovery-kit*

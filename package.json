@@ -1,0 +1,11 @@
+{
+  "name": "apx-installation",
+  "private": true,
+  "description": "This organization's dedicated apx installation (installation.json) and the apx release it runs.",
+  "scripts": {
+    "apx": "./scripts/apx.sh"
+  },
+  "dependencies": {
+    "@apx-dist/installer": "0.30.3"
+  }
+}

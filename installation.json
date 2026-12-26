@@ -1,0 +1,8 @@
+{
+  "$schema": "./node_modules/@apx-dist/installer/installation.schema.json",
+  "zone": "example-apx.com",
+  "owner": "first.admin@example.com",
+  "cloudflare": { "accountId": "0123456789abcdef0123456789abcdef" },
+  "aws": { "accountId": "123456789012", "region": "us-east-1", "sentinelSize": "t4g.small" },
+  "newRelic": { "accountId": 1234567, "region": "us" }
+}

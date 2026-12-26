@@ -1,0 +1,290 @@
+# apx for this installation (README). The one secret in GitHub is APX_PACKAGES_TOKEN, a read token for apx's private
+# releases on GitHub Packages (README, Access to releases), as an Actions secret and a Dependabot secret; it reads
+# releases and nothing else. The Action signs in to AWS with GitHub's OIDC as the stack's fixed role apx-installer, and
+# the installer reads the Cloudflare token and the New Relic key from the stack's Secrets Manager secret, which only
+# that role reads.
+#
+# Pull requests (Dependabot's version bumps): the release diff, read-only. pull_request_target runs this file as it is
+# on main, for pull requests into main only; the scripts come from main, and the pull request's package.json and
+# package-lock.json are checked out beside them as data, never run.
+# Pushes to main, and Run workflow → apply: verify the pinned release, check GitHub's protections, assume the installer
+# role and apply (the first install when nothing is live yet, an upgrade otherwise). Before the stack exists the role
+# cannot be assumed: the setup job then writes the setup page into the run's summary.
+# Run workflow → approve-owner: the first owner's passkey, with the check code their page shows; then the install
+# continues. Run workflow → delete-installation: deletes what the first install made, once an AWS administrator has set
+# the stack's AllowDelete to yes and the zone is typed.
+name: apx
+
+on:
+  # Only pull requests into main: a pull request into another branch would otherwise run that branch's scripts.
+  pull_request_target:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: What to run
+        type: choice
+        options: [apply, approve-owner, delete-installation]
+        default: apply
+      bypass_list_empty:
+        description: "First install only, by a repository administrator: I checked that the imported ruleset's bypass list is empty"
+        type: boolean
+        default: false
+      check_code:
+        description: 'approve-owner: the check code on the passkey page (XXXX-XXXX)'
+        type: string
+        default: ''
+      owner_email:
+        description: "approve-owner: whose passkey, when not installation.json's owner"
+        type: string
+        default: ''
+      zone:
+        description: 'delete-installation: type the zone to delete'
+        type: string
+        default: ''
+
+permissions: {}
+
+# Two runs never overlap (an apply, an approval, a delete); the installer's own lock keeps a laptop apart too.
+concurrency:
+  group: apx
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  diff:
+    name: Release diff
+    # Pull requests from forks get no diff: their head commit is not in this repository.
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # main as it is (the event's default checkout): the only code this job runs (scripts/, .npmrc).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The pull request's pins, as data only: two JSON files in pr/, read by release-diff.mjs, never run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          persist-credentials: false
+          sparse-checkout: |
+            package.json
+            package-lock.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.15.1'
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      # Dependabot's pull requests get the Dependabot secret of the same name; the pull request's files never run with it.
+      - name: Release diff
+        env:
+          APX_PACKAGES_TOKEN: ${{ secrets.APX_PACKAGES_TOKEN }}
+        run: node scripts/release-diff.mjs --base HEAD --head-dir pr | tee -a "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: Apply
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run == 'apply'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: apx-production
+    permissions:
+      # contents: the checkout. actions: the installer reads apx-production's branch rule (GET environments/...).
+      # The rules that apply to main (GET rules/branches/main) need only metadata, which every token has; the
+      # repository's administration permission cannot be given to this token, so who may bypass stays a person's check.
+      contents: read
+      actions: read
+      id-token: write
+    # The setup job reads them: whether the protections held, and whether the installer role could be assumed.
+    outputs:
+      protections: ${{ steps.protections.outcome }}
+      assume: ${{ steps.assume.outcome }}
+    steps:
+      # The whole history: apply refuses a commit that does not contain the one the last apply started from (a re-run
+      # of an old run), and needs the history to tell.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.15.1'
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Verify and install the pinned release
+        env:
+          APX_PACKAGES_TOKEN: ${{ secrets.APX_PACKAGES_TOKEN }}
+        run: ./scripts/setup.sh
+      # The first install waits for a person's word that the imported ruleset's bypass list is empty, since the workflow
+      # token cannot read that list. Only a repository administrator's tick counts: anyone who may run workflows could
+      # tick it otherwise. The installer reads APX_BYPASS_LIST_EMPTY only when nothing is installed yet.
+      - name: Who ticked "bypass list is empty"
+        id: bypass
+        if: github.event_name == 'workflow_dispatch' && inputs.bypass_list_empty
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq .permission)"
+          if [ "$role" != admin ]; then
+            echo "::error::$ACTOR ticked \"bypass list is empty\" but is not a repository administrator ($role); an administrator runs the first install"
+            exit 1
+          fi
+          echo "confirmed=yes" >> "$GITHUB_OUTPUT"
+      # The installer role's name is fixed by the stack; only the account comes from installation.json.
+      - name: The installer role and region
+        id: installation
+        run: |
+          account="$(jq -r .aws.accountId installation.json)"
+          [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "::error::installation.json: aws.accountId is not a 12-digit AWS account id"; exit 1; }
+          { echo "role=arn:aws:iam::$account:role/apx-installer"; echo "region=$(jq -r .aws.region installation.json)"; } >> "$GITHUB_OUTPUT"
+      # GitHub's protections before any cloud is contacted, the AWS role included: read with the workflow token only.
+      - name: GitHub's protections
+        id: protections
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/apx.sh protections
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        id: assume
+        with:
+          role-to-assume: ${{ steps.installation.outputs.role }}
+          aws-region: ${{ steps.installation.outputs.region }}
+      - name: Apply
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APX_BYPASS_LIST_EMPTY: ${{ steps.bypass.outputs.confirmed }}
+        run: ./scripts/apx.sh apply --yes
+
+  # Before the protections and the stack exist. Without cloud access nothing can tell whether the stack exists, and a
+  # variable a person sets would be one more action that can be wrong. So the apply job tries: when the protections are
+  # missing, or GitHub's OIDC token cannot assume apx-installer (no stack yet, or a stack that trusts another
+  # repository), this job writes the setup page. It has only read access to the repository and none to any cloud.
+  setup:
+    name: Setup
+    needs: apply
+    if: failure() && (needs.apply.outputs.protections == 'failure' || needs.apply.outputs.assume == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.15.1'
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Verify and install the pinned release
+        env:
+          APX_PACKAGES_TOKEN: ${{ secrets.APX_PACKAGES_TOKEN }}
+        run: ./scripts/setup.sh
+      # GITHUB_REPOSITORY, GITHUB_REPOSITORY_ID and GITHUB_REPOSITORY_OWNER_ID (GitHub's own variables) give the
+      # installer role's exact OIDC subject; the stack's template is the one the pinned release names (its
+      # bootstrapVersion, in apx's public template bucket).
+      - name: The setup page
+        run: ./scripts/apx.sh setup-summary >> "$GITHUB_STEP_SUMMARY"
+
+  approve-owner:
+    name: Approve owner
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.run == 'approve-owner'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: apx-production
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.15.1'
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Verify and install the pinned release
+        env:
+          APX_PACKAGES_TOKEN: ${{ secrets.APX_PACKAGES_TOKEN }}
+        run: ./scripts/setup.sh
+      - name: The installer role and region
+        id: installation
+        run: |
+          account="$(jq -r .aws.accountId installation.json)"
+          [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "::error::installation.json: aws.accountId is not a 12-digit AWS account id"; exit 1; }
+          { echo "role=arn:aws:iam::$account:role/apx-installer"; echo "region=$(jq -r .aws.region installation.json)"; } >> "$GITHUB_OUTPUT"
+      # GitHub's protections before any cloud is contacted, the AWS role included: read with the workflow token only.
+      - name: GitHub's protections
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/apx.sh protections
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.installation.outputs.role }}
+          aws-region: ${{ steps.installation.outputs.region }}
+      # Inputs reach the commands through the environment, never written into the script.
+      - name: Approve the first owner's passkey
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CHECK_CODE: ${{ inputs.check_code }}
+          OWNER_EMAIL: ${{ inputs.owner_email }}
+        run: ./scripts/apx.sh approve-owner --code "$CHECK_CODE" ${OWNER_EMAIL:+--email "$OWNER_EMAIL"}
+      # The install waited for the owner; it continues to the end now.
+      - name: Continue the install
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/apx.sh apply --yes
+
+  delete-installation:
+    name: Delete installation
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.run == 'delete-installation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: apx-production
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.15.1'
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Verify and install the pinned release
+        env:
+          APX_PACKAGES_TOKEN: ${{ secrets.APX_PACKAGES_TOKEN }}
+        run: ./scripts/setup.sh
+      - name: The installer role and region
+        id: installation
+        run: |
+          account="$(jq -r .aws.accountId installation.json)"
+          [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "::error::installation.json: aws.accountId is not a 12-digit AWS account id"; exit 1; }
+          { echo "role=arn:aws:iam::$account:role/apx-installer"; echo "region=$(jq -r .aws.region installation.json)"; } >> "$GITHUB_OUTPUT"
+      # GitHub's protections before any cloud is contacted, the AWS role included: read with the workflow token only.
+      - name: GitHub's protections
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/apx.sh protections
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.installation.outputs.role }}
+          aws-region: ${{ steps.installation.outputs.region }}
+      # The delete checks GitHub's protections first, as apply does: the workflow token reads them.
+      - name: Delete what the first install made
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ZONE: ${{ inputs.zone }}
+        run: ./scripts/apx.sh delete --zone "$ZONE"

@@ -2,7 +2,9 @@
 # its releases with GitHub's OIDC token for that server (the same download every apx job makes; no secret), and when
 # a newer release has been out for three days (so a release apx withdraws usually never reaches this repository), it
 # pins that release on a branch, verifies it with scripts/verify-release.sh, and opens a pull request whose text is the
-# release diff. Never merged by itself: the merge is a person's approval, and the merge's push deploys it.
+# release diff. Never merged by itself: the merge is a person's approval, and the merge's push deploys it. Run workflow
+# with a version proposes that release at once, with no three-day wait: whoever starts it (a person with write access,
+# or apx's release step for apx's own test installation) has chosen it; it is verified and reviewed the same way.
 #
 # The pull request is opened with this job's GITHUB_TOKEN, which GitHub lets do so only when the repository allows it
 # (Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests"; the setup page's
@@ -14,6 +16,12 @@ on:
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
+    inputs:
+      version:
+        description: A published release to propose now (e.g. 0.31.3), newer than the pin; empty waits three days as the schedule does
+        required: false
+        default: ''
+        type: string
 
 permissions: {}
 
@@ -39,8 +47,11 @@ jobs:
       # Only apx's release server takes this job's token: it carries no environment, so the AWS role refuses it.
       id-token: write
     steps:
+      # main as it is now, not the commit the run started on: a rerun then reads the current pin and never proposes
+      # an older release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/heads/main
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -48,25 +59,30 @@ jobs:
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
       - name: The newest release out for three days
         id: next
+        env:
+          ASKED: ${{ inputs.version }}
         run: |
+          [ -z "$ASKED" ] || [[ "$ASKED" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$ASKED' is not a release version x.y.z"; exit 1; }
           APX_RELEASE_TOKEN="$(./scripts/verify-release.sh --print-token)"
           export APX_RELEASE_TOKEN
           npm view @apx-dist/installer time --json > "$RUNNER_TEMP/times.json"
-          # Releases only, no pre-release; the newest whose publication is three days old and newer than the pin.
+          # Releases only, no pre-release; newer than the pin; the newest out for three days, or exactly the one asked for.
           next="$(node -e '
             const fs = require("node:fs");
             const pinned = JSON.parse(fs.readFileSync("package.json", "utf8")).dependencies["@apx-dist/installer"];
             const times = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const asked = process.argv[2];
             const key = v => v.split(".").map(Number);
             const newer = (a, b) => { const [x, y] = [key(a), key(b)]; for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
-            const due = Date.now() - 3 * 24 * 3600 * 1000;
+            const due = asked ? Infinity : Date.now() - 3 * 24 * 3600 * 1000;
             const ready = Object.entries(times)
-              .filter(([v, t]) => /^\d+\.\d+\.\d+$/.test(v) && Date.parse(t) <= due && newer(v, pinned))
+              .filter(([v, t]) => /^\d+\.\d+\.\d+$/.test(v) && Date.parse(t) <= due && newer(v, pinned) && (!asked || v === asked))
               .map(([v]) => v)
               .sort((a, b) => (newer(a, b) ? 1 : -1));
             process.stdout.write(ready.at(-1) ?? "");
-          ' "$RUNNER_TEMP/times.json")"
+          ' "$RUNNER_TEMP/times.json" "$ASKED")"
           echo "version=$next" >> "$GITHUB_OUTPUT"
+          if [ -n "$ASKED" ] && [ -z "$next" ]; then echo "::error::apx $ASKED is not a published release newer than the pin"; exit 1; fi
           if [ -z "$next" ]; then echo "No newer apx release has been out for three days." | tee -a "$GITHUB_STEP_SUMMARY"; fi
       - name: Is it proposed already
         id: proposed

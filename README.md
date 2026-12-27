@@ -65,10 +65,13 @@ gh run download --name apx-release --dir .apx-release "$(gh api 'repos/{owner}/{
 
 The workflow **apx upgrade** (`.github/workflows/apx-upgrade.yml`) checks daily and opens each release as a pull request
 three days after it is published, verified, with the release diff as its text: what each Terraform configuration,
-Worker, migration and the stack change, with security-relevant changes flagged. Merge it after review; the merge
-deploys it. It opens pull requests with the workflow's own token, so Settings → Actions → General → **Allow GitHub
-Actions to create and approve pull requests** must be on (otherwise its run links the branch to open by hand). A rollback is the same with the older version; the installer refuses a version older than the
-live database can serve and names anything it cannot undo. Read each release's notes first.
+Worker, migration and the stack change, with security-relevant changes flagged. To take a release sooner (a fix you
+need now), run the workflow by hand with its version (**Actions** → **apx upgrade** → **Run workflow**, or `gh workflow
+run apx-upgrade.yml -f version=<version>`): it is verified and proposed the same way, without the three days. Merge it
+after review; the merge deploys it. It opens pull requests with the workflow's own token, so Settings → Actions → General → **Allow GitHub
+Actions to create and approve pull requests** must be on (otherwise its run links the branch to open by hand). Run workflow only proposes newer releases. A rollback is a reviewed pull request too: revert the
+upgrade's pull request (its **Revert** button), which puts the previous pin and lockfile back; the installer refuses a
+version older than the live database can serve and names anything it cannot undo. Read each release's notes first.
 
 The Action refuses to run while `main` lacks its protections (a pull request, an approval, a code owner's review) or
 `apx-production` deploys from another branch. Nothing pushes to `main` but a merge.
